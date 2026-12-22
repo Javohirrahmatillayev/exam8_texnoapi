@@ -1,8 +1,13 @@
+from django.db import transaction
+from django.db.models import F
 from django.shortcuts import render
-from rest_framework.viewsets import ModelViewSet
+from rest_framework import mixins
+from rest_framework.exceptions import ValidationError
+from rest_framework.viewsets import GenericViewSet, ModelViewSet
 from .models import *
 from .serializers import *
 from rest_framework.permissions import IsAdminUser, AllowAny, IsAuthenticated
+from .permissions import IsOwnerOrAdmin
 from rest_framework.generics import ListAPIView
 from django.views.decorators.cache import cache_page
 from django.utils.decorators import method_decorator
@@ -41,7 +46,10 @@ class ProductImageViewset(ModelViewSet):
         return [AllowAny()]
     
     
-class OrderViewset(ModelViewSet):
+class OrderViewset(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
+                   mixins.ListModelMixin, GenericViewSet):
+    # Tahrirlash va o'chirish yo'q: aks holda ombor hisobi buziladi.
+    # Statusni admin panelda admin o'zgartiradi.
     serializer_class = OrderSerializer
     permission_classes = [IsAuthenticated]
     
@@ -49,10 +57,22 @@ class OrderViewset(ModelViewSet):
         return Order.objects.filter(user = self.request.user)
     
     def perform_create(self, serializer):
-        serializer.save(user = self.request.user)
-        for product in Order.products.all():
-            product.quantity -= 1
-            product.save()
+        ids = {product.id for product in serializer.validated_data['products']}
+
+        # Yo buyurtma ham, ombor ham o'zgaradi, yo hech biri.
+        with transaction.atomic():
+            products = list(Product.objects.select_for_update().filter(id__in=ids).order_by('id'))
+            sold_out = [product.name for product in products if product.quantity < 1]
+            if sold_out:
+                raise ValidationError({'products': [f"Omborda qolmagan: {', '.join(sold_out)}"]})
+
+            # Narx va statusni mijoz emas, server belgilaydi.
+            serializer.save(
+                user=self.request.user,
+                status='new',
+                total_price=sum(product.price for product in products),
+            )
+            Product.objects.filter(id__in=ids).update(quantity=F('quantity') - 1)
     
 class CommentViewset(ModelViewSet):
     serializer_class = CommentSerializer
@@ -62,7 +82,7 @@ class CommentViewset(ModelViewSet):
     
     def get_permissions(self):
         if self.action in ['create', 'update', 'partial_update', 'destroy']:
-            return [IsAuthenticated()]
+            return [IsAuthenticated(), IsOwnerOrAdmin()]
         return [AllowAny()]
     
     def perform_create(self, serializer):
